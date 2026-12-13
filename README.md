@@ -2,6 +2,8 @@
 
 Parquet files of game, player, team, and roster data for MLB, NBA, NFL, NHL, college football, and men's college basketball. One file per league, data set, and season. Current seasons are rebuilt every night. Older seasons are added by a backfill that is started by hand.
 
+`sportsleader-data` (formerly `WalrusQuant/bayesratings-data`; that old name still redirects here) replaced the old `bayesRatings` nightly cron export. The nightly publish, the freshness check, and the one-season backfill are GitHub Actions workflows in [`.github/workflows/`](.github/workflows). The Python package in this repository is still named `bayesratings` (the `bayesratings/` directory). There is no `pyproject.toml` or `setup.py`. From the repository root, after `pip install -r requirements.txt`, the workflows run `python -m bayesratings.nightly` and `python -m bayesratings.season_backfill` on Python 3.12. Dependencies are pandas and pyarrow.
+
 Downloads are GitHub Release assets. A file keeps the same URL when a new copy is published.
 
 ## URLs
@@ -75,17 +77,38 @@ Column names and types for each file are in the manifest. This page does not rep
 
 ## Update schedule
 
-Every day at about 4:00 AM America/Chicago, from GitHub Actions in this repo. The job loads the current-season Parquet files and refreshes the last two days of games, team box scores, team game stats, and player game logs. Summary requests run a few at a time, and only for games that are new or whose score changed. College football and men's college basketball join that run after their current-season files have been published. A backfill of an older college season does not by itself start the nightly college update. It also refreshes current ESPN rosters, new ESPN injury details, ESPN transactions, NFL depth charts, and ESPN probables and weather. NBA.com starting lineups are refreshed for the last eight days through the next day. NHL starters, forward lines, and defense pairs are read from the official NHL API for completed games in that same window that do not already have both the official starters and the lines. A game whose shift chart is empty is read again on a later night until 48 hours after the opening faceoff. A changed file is published again at the same URL. Older seasons are left in place.
+Nightly publishing is [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) (`Nightly data update`).
 
-The Freshness watchdog workflow (`.github/workflows/freshness-watchdog.yml`) is dispatched around 5:30 AM America/Chicago. Its `check-freshness` job reads `generated_at` on the published manifest and fails when that timestamp is not today's America/Chicago date, or when the manifest cannot be read.
+GitHub schedules are UTC. The file sets two cron lines, `15 9 * * *` and `15 10 * * *` (09:15 and 10:15 UTC). 09:15 UTC is 4:15 AM America/Chicago in daylight time and 3:15 AM in standard time. 10:15 UTC is 5:15 AM in daylight time and 4:15 AM in standard time. In daylight time the 09:15 UTC run is the scheduled publish, and the 10:15 UTC run skips once today's manifest exists. In standard time the 09:15 UTC run is before 04:00 and leaves the files unchanged, and the 10:15 UTC run is the scheduled publish. A schedule that GitHub starts late still updates once, unless this Chicago date is already published.
 
-NBA official injury reports, NFL practice reports, MLB Stats API transactions, and National Weather Service forecasts are not re-fetched. Rows already published from those sources stay in the files. If a lineup page is missing or the source blocks the fetch, that page is logged and skipped. The rest of the nightly publish still runs.
+- A scheduled run before 04:00 America/Chicago succeeds and leaves the files unchanged. That run skips the manifest fetch.
+- A scheduled run at or after 04:00 reads `generated_at` on the published manifest. It updates when that timestamp is on a Chicago date other than today. If the manifest cannot be read, or `generated_at` is missing, the job fails.
+- `workflow_dispatch` updates on every manual run, including when today's manifest is already published.
+- The concurrency group is `nightly-data` with `cancel-in-progress: false`. A second run waits for the first. After the first publishes today's manifest, the waiting scheduled run skips.
+- Permissions are `contents: write`. The job checks out the repo, sets up Python 3.12, and, when the decide step chooses to update, installs `requirements.txt` and runs `python -m bayesratings.nightly`.
+
+That command loads the current-season Parquet files and refreshes today and the two days before it: games, team box scores, team game stats, and player game logs. Summary requests run 4 at a time, and only for games that are new or whose score changed. College football and men's college basketball join that run after their current-season files have been published. A backfill of an older college season does not by itself start the nightly college update. It also refreshes current ESPN rosters, new ESPN injury details, ESPN transactions, NFL depth charts, and ESPN probables and weather. NBA.com starting lineups are refreshed for the last eight days through the next day. NHL starters, forward lines, and defense pairs are read from the official NHL API for completed games in that same window that do not already have both the official starters and the lines. A game whose shift chart is empty is read again on a later night until 48 hours after the opening faceoff. A changed file is published again at the same URL. Older seasons are left in place.
+
+NBA official injury reports, NFL practice reports, MLB Stats API transactions, and National Weather Service forecasts stay as already published. If a lineup page is missing or the source blocks the fetch, that page is logged and skipped. The rest of the nightly publish still runs.
+
+## Freshness watchdog
+
+[`.github/workflows/freshness-watchdog.yml`](.github/workflows/freshness-watchdog.yml) (`Freshness watchdog`) runs only on `workflow_dispatch`. An external scheduler starts it around 5:30 AM America/Chicago, after the nightly update. The `check-freshness` job fetches the published manifest with the runner's Python. It exits 0 when `generated_at` is today's America/Chicago date. It exits non-zero when that timestamp is another Chicago date, when `generated_at` cannot be parsed, or when the manifest cannot be read. Permissions are `contents: read`.
 
 ## Backfill one season
 
-`.github/workflows/backfill.yml` builds one league and one season, then uploads that season's files and its coverage report. It does not run on a schedule and it is not in the nightly job's concurrency group. Summary requests run 4 at a time. A request that is rate limited or a server error is retried with backoff. The job limit is 180 minutes. The script stops after 150 minutes, before the next date, and prints `RESULT incomplete=1`. Run the same command again: finished dates stay in the cached database and the upload waits until the season window is done. Add `-f force=true` only when that season should be rebuilt and uploaded again.
+[`.github/workflows/backfill.yml`](.github/workflows/backfill.yml) (`Backfill one season`) builds one league and one season, then uploads that season's files and its coverage report. The only trigger is `workflow_dispatch`.
 
-Start a run between 9:00 AM and 1:00 AM America/Chicago so it is finished before the 4:15 AM CT nightly job.
+- `league` (required): `cfb`, `cbb`, `mlb`, `nba`, `nfl`, or `nhl`.
+- `season` (required): season year. College football, NFL, and MLB use the year the season starts. Men's college basketball, NBA, and NHL use the year the season ends.
+- `force` (default false): rebuild and upload even when this season is already in the manifest. A forced run deletes `backfill-cache` and skips the cache restore and save steps.
+- `max_dates` (default empty): stop after this many scoreboard dates. Empty means the whole season window, still subject to the time limit below. A value that is not a number fails the step.
+
+The concurrency group is `season-backfill-<league>-<season>` with `cancel-in-progress: false`. That group is separate from `nightly-data`, so a pending nightly run stays queued. Permissions are `contents: write`. The job timeout is 180 minutes. It uses Python 3.12. When `force` is false, the job restores a previous `backfill-cache` for that league and season (cache keys prefixed `season-backfill-<league>-<season>-`) and saves the cache at the end, including after a failure. The save step is `continue-on-error`.
+
+The run command is `python -m bayesratings.season_backfill` with `--cache backfill-cache`, `--summary-workers 4`, and `--max-minutes 150`, plus `--force` when `force` is true and `--max-dates` when `max_dates` is set. Summary requests run 4 at a time. A request that returns 429 or a server error is retried with exponential backoff. The script stops after 150 minutes, before the next date, and prints `RESULT incomplete=1`. A stop with no request errors still exits 0, so a green run can be unfinished. Finished dates stay in the cached database. The upload waits until every date in the season window is done. Run the same inputs again to continue. Set `force` to true only when that season should be rebuilt and uploaded again. When the season is already in the manifest and `force` is false, the script skips the fetch and the upload.
+
+The workflow accepts a dispatch at any hour. `python -m bayesratings.queue_seasons --run` dispatches only from 9:00 AM until 1:00 AM America/Chicago, so a 150-minute run finishes before the 4:15 AM CT nightly cron. From 1:00 AM until 9:00 AM it exits without dispatching. `--anytime` overrides that window.
 
 One season:
 
@@ -98,14 +121,14 @@ gh workflow run backfill.yml --repo WalrusQuant/sportsleader-data -f league=nhl 
 gh workflow run backfill.yml --repo WalrusQuant/sportsleader-data -f league=mlb -f season=2003
 ```
 
-Watch that run, then repeat the next season only after it finishes:
+Watch that run, then repeat the next season only after it finishes. `gh run watch --exit-status` can exit 0 while the log still says `RESULT incomplete=1`. Read that line before starting the next season:
 
 ```
 gh run list --repo WalrusQuant/sportsleader-data --workflow backfill.yml --limit 1 --json databaseId,status,url,createdAt
 gh run watch <run-id> --repo WalrusQuant/sportsleader-data --exit-status
 ```
 
-A range for one league, newest missing season first and one run at a time. The commands below print the `gh` lines. Add `--run` to dispatch them and wait. NHL 2005 is skipped. `--run` will not start between 1:00 AM and 9:00 AM CT.
+A range for one league, newest missing season first and one run at a time. The commands below print the `gh` lines. Add `--run` to dispatch them and wait, inside the 9:00 AM to 1:00 AM window above. NHL 2005 is skipped. `--run` checks the log for `RESULT incomplete=1` and dispatches that season again, up to 6 attempts.
 
 ```
 python -m bayesratings.queue_seasons --league nfl --from-season 2020 --to-season 1999 --print
